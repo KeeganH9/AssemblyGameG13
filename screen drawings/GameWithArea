@@ -1,0 +1,799 @@
+.psx               ; assemble for PlayStation (armips)
+.create "Game5Areas.exe", 0x80010000-0x800
+
+.org 0x80010000-0x800
+.db "PS-X EXE"
+.dw 0,0
+.dw 0x80010000          ; PC
+.dw 0xFFFFFFFF          ; GP (do not set)
+.dw 0x80010000          ; load address
+.dw CodeEnd-CodeStart   ; program length (code + data)
+.dw 0,0,0,0
+.dw 0x801FFF00          ; SP (BIOS sets SP)
+
+.org 0x80010000
+CodeStart:
+
+
+; 5-AREA PLATFORMER (based on your 5 sketches)
+; W (D-pad UP)   -> jump
+; A (D-pad LEFT) -> left
+; D (D-pad RIGHT)-> right
+;
+; Right edge (x >= 304):
+;   - if not last area: go to next area & respawn at its spawn
+;   - if last area: clamp at x = 304
+;
+; Falling below y > 240 respawns at CURRENT area's spawn.
+; Ground line at y = 200 plus area-specific platforms.
+
+
+main:
+    jal  InitPad
+    nop
+
+    ; CurrentArea = 0
+    la   $t0, CurrentArea
+    sw   $zero, 0($t0)
+
+    ; spawn from area 0
+    la   $t0, AreaSpawnX
+    lw   $t1, 0($t0)
+    nop
+    la   $t2, PlayerX
+    sw   $t1, 0($t2)
+
+    la   $t0, AreaSpawnY
+    lw   $t1, 0($t0)
+    nop
+    la   $t2, PlayerY
+    sw   $t1, 0($t2)
+
+    la   $t2, PlayerVX
+    sw   $zero, 0($t2)
+    la   $t2, PlayerVY
+    sw   $zero, 0($t2)
+
+; ============================================================
+; GAME LOOP
+; ============================================================
+GameLoop:
+   
+    ; 1) Input
+    
+    jal  ReadInput
+    nop
+    move $t0, $v0          ; held flags
+    move $t1, $v1          ; new-press flags
+
+    la   $t2, JumpPress
+    sw   $t1, 0($t2)
+
+  
+    ;  Horizontal movement (vx)
+  
+    la   $t3, PlayerVX
+    sw   $zero, 0($t3)     ; vx = 0
+
+    ; left? bit0
+    andi $t4, $t0, 1
+    beq  $t4, $zero, GL3_CheckRight
+    nop
+    li   $t5, -3
+    sw   $t5, 0($t3)
+
+GL3_CheckRight:
+    ; right? bit1
+    andi $t4, $t0, 2
+    beq  $t4, $zero, GL3_HorzDone
+    nop
+    li   $t5, 3
+    sw   $t5, 0($t3)
+
+GL3_HorzDone:
+ 
+    ; 3) Load current position/velocity
+   
+    la   $t6, PlayerY
+    lw   $s0, 0($t6)       ; s0 = y
+    nop
+    la   $t6, PlayerVY
+    lw   $s1, 0($t6)       ; s1 = vy
+    nop
+    la   $t6, PlayerX
+    lw   $s5, 0($t6)       ; s5 = x
+    nop
+
+
+    ; onGround check (for jump only)
+    ;     true if:
+    ;       a) y == 200 (floor), or
+    ;       b) feet (y+16) resting on a platform
+  
+    li   $s6, 0            ; onGround = 0
+
+    li   $t7, 200
+    bne  $s0, $t7, GL3_CheckPlatGround
+    nop
+    li   $s6, 1
+    j    GL3_OnGroundDone
+    nop
+
+GL3_CheckPlatGround:
+    jal  LoadAreaPlatformInfo
+    nop
+    li   $t0, 0            ; i = 0
+
+GL3_OnPlatLoopGround:
+    beq  $t0, $t4, GL3_OnGroundDone
+    nop
+
+    sll  $t1, $t0, 2
+
+    add  $t2, $s2, $t1
+    lw   $t2, 0($t2)       ; startX
+    nop
+    add  $t3, $s3, $t1
+    lw   $t3, 0($t3)       ; endX
+    nop
+    add  $t7, $s4, $t1
+    lw   $t7, 0($t7)       ; platY
+    nop
+
+    ; x in [startX, endX]?
+    slt  $t8, $s5, $t2
+    bne  $t8, $zero, GL3_NextPlatGround
+    nop
+    slt  $t8, $t3, $s5
+    bne  $t8, $zero, GL3_NextPlatGround
+    nop
+
+    ; feet approx on top: feet between platY and platY+2
+    addi $a0, $s0, 16        ; feet
+    slt  $t8, $a0, $t7       ; feet < platY ?
+    bne  $t8, $zero, GL3_NextPlatGround
+    nop
+    addi $a1, $t7, 2         ; platY+2
+    slt  $t8, $a1, $a0       ; platY+2 < feet ?
+    bne  $t8, $zero, GL3_NextPlatGround
+    nop
+
+    li   $s6, 1              ; onGround = 1
+    j    GL3_OnGroundDone
+    nop
+
+GL3_NextPlatGround:
+    addi $t0, $t0, 1
+    j    GL3_OnPlatLoopGround
+    nop
+
+GL3_OnGroundDone:
+
+    ;  Jump (edge + onGround)
+
+    la   $t0, JumpPress
+    lw   $t1, 0($t0)
+    nop
+    andi $t2, $t1, 4        ; bit2 = jump
+    beq  $t2, $zero, GL3_NoJump
+    nop
+    beq  $s6, $zero, GL3_NoJump
+    nop
+    li   $s1, -12           ; vy = -12
+
+GL3_NoJump:
+    ; gravity: vy++
+    addi $s1, $s1, 1
+
+    ; store vy
+    la   $t0, PlayerVY
+    sw   $s1, 0($t0)
+
+  
+    ;  Integrate X + area transitions
+   
+    la   $t0, PlayerVX
+    lw   $t1, 0($t0)
+    nop
+    la   $t0, PlayerX
+    lw   $t2, 0($t0)
+    nop
+    add  $t2, $t2, $t1
+    sw   $t2, 0($t0)
+
+    ; right edge?
+    li   $t3, 304
+    slt  $t4, $t3, $t2      ; 304 < x ?
+    beq  $t4, $zero, GL3_CheckLeftEdge
+    nop
+    jal  AdvanceAreaIfPossible
+    nop
+    j    GL3_AfterXEdges
+    nop
+
+GL3_CheckLeftEdge:
+    li   $t3, 0
+    slt  $t4, $t2, $t3      ; x < 0 ?
+    beq  $t4, $zero, GL3_AfterXEdges
+    nop
+    li   $t2, 0
+    la   $t0, PlayerX
+    sw   $t2, 0($t0)
+
+GL3_AfterXEdges:
+    ; reload x,y,vy (area change might have moved us)
+    la   $t0, PlayerY
+    lw   $s0, 0($t0)
+    nop
+    la   $t0, PlayerVY
+    lw   $s1, 0($t0)
+    nop
+    la   $t0, PlayerX
+    lw   $s5, 0($t0)
+    nop
+
+  
+    ;  Integrate Y
+
+    add  $s0, $s0, $s1
+    la   $t0, PlayerY
+    sw   $s0, 0($t0)
+
+
+    ;  Landing on platforms if falling (vy > 0)
+
+    blez $s1, GL3_SkipPlatLanding
+    nop
+
+    jal  LoadAreaPlatformInfo
+    nop
+    li   $t0, 0            ; i = 0
+
+GL3_PlatLandLoop:
+    beq  $t0, $t4, GL3_AfterPlatLanding
+    nop
+
+    sll  $t1, $t0, 2
+
+    add  $t2, $s2, $t1
+    lw   $t2, 0($t2)       ; startX
+    nop
+    add  $t3, $s3, $t1
+    lw   $t3, 0($t3)       ; endX
+    nop
+    add  $t7, $s4, $t1
+    lw   $t7, 0($t7)       ; platY
+    nop
+
+    ; x in [startX, endX]?
+    slt  $t8, $s5, $t2
+    bne  $t8, $zero, GL3_NextPlatLanding
+    nop
+    slt  $t8, $t3, $s5
+    bne  $t8, $zero, GL3_NextPlatLanding
+    nop
+
+    ; body above platform, feet below/at platform:
+    ;   y <= platY  AND  y+16 >= platY
+    slt  $t8, $t7, $s0      ; platY < y ?
+    bne  $t8, $zero, GL3_NextPlatLanding
+    nop
+    addi $a0, $s0, 16       ; feet
+    slt  $t8, $a0, $t7      ; feet < platY ?
+    bne  $t8, $zero, GL3_NextPlatLanding
+    nop
+
+    ; Land on platform
+    addi $s0, $t7, -16
+    la   $t1, PlayerY
+    sw   $s0, 0($t1)
+    li   $s1, 0
+    la   $t1, PlayerVY
+    sw   $s1, 0($t1)
+    j    GL3_AfterPlatLanding
+    nop
+
+GL3_NextPlatLanding:
+    addi $t0, $t0, 1
+    j    GL3_PlatLandLoop
+    nop
+
+GL3_SkipPlatLanding:
+    ; no landing
+GL3_AfterPlatLanding:
+    ; reload y after possible landing
+    la   $t0, PlayerY
+    lw   $s0, 0($t0)
+    nop
+
+   
+    ;  Death (fall) + floor clamp
+ 
+    li   $t1, 240
+    slt  $t2, $s0, $t1      ; y < 240 ?
+    bne  $t2, $zero, GL3_CheckFloor
+    nop
+    jal  RespawnCurrentArea
+    nop
+    j    GL3_PhysicsDone
+    nop
+
+GL3_CheckFloor:
+    li   $t1, 200
+    slt  $t2, $s0, $t1      ; y < 200 ?
+    bne  $t2, $zero, GL3_PhysicsDone
+    nop
+    li   $s0, 200
+    la   $t0, PlayerY
+    sw   $s0, 0($t0)
+    li   $s1, 0
+    la   $t0, PlayerVY
+    sw   $s1, 0($t0)
+
+GL3_PhysicsDone:
+    jal  UpdateTimer
+    nop
+
+    jal  DrawPlayer
+    nop
+
+    li   $t0, 50000
+GL3_DelayLoop:
+    addi $t0, $t0, -1
+    bne  $t0, $zero, GL3_DelayLoop
+    nop
+
+    j    GameLoop
+    nop
+
+
+
+; LoadAreaPlatformInfo
+
+LoadAreaPlatformInfo:
+    addiu $sp, $sp, -8
+    sw    $ra, 4($sp)
+
+    la   $t9, CurrentArea
+    lw   $t8, 0($t9)
+    nop
+    sll  $t8, $t8, 2          ; idx * 4
+
+    ; numPlatforms
+    la   $t3, AreaNumPlatforms
+    add  $t3, $t3, $t8
+    lw   $t4, 0($t3)
+    nop
+
+    ; XStart ptr
+    la   $t3, AreaPlatXStartPtrs
+    add  $t3, $t3, $t8
+    lw   $s2, 0($t3)
+    nop
+
+    ; XEnd ptr
+    la   $t3, AreaPlatXEndPtrs
+    add  $t3, $t3, $t8
+    lw   $s3, 0($t3)
+    nop
+
+    ; Y ptr
+    la   $t3, AreaPlatYPtrs
+    add  $t3, $t3, $t8
+    lw   $s4, 0($t3)
+    nop
+
+    lw   $ra, 4($sp)
+    addiu $sp, $sp, 8
+    jr   $ra
+    nop
+
+
+
+; AdvanceAreaIfPossible
+
+AdvanceAreaIfPossible:
+    addiu $sp, $sp, -8
+    sw    $ra, 4($sp)
+
+    la   $t9, CurrentArea
+    lw   $t8, 0($t9)
+    nop
+
+    la   $t0, NumAreas
+    lw   $t1, 0($t0)
+    nop
+    addi $t1, $t1, -1         ; last index
+    slt  $t2, $t8, $t1
+    beq  $t2, $zero, ClampRightOnly
+    nop
+
+    ; go to next area
+    addi $t8, $t8, 1
+    sw   $t8, 0($t9)
+    sll  $t3, $t8, 2
+
+    ; X spawn
+    la   $t0, AreaSpawnX
+    add  $t0, $t0, $t3
+    lw   $t4, 0($t0)
+    nop
+    la   $t5, PlayerX
+    sw   $t4, 0($t5)
+
+    ; Y spawn
+    la   $t0, AreaSpawnY
+    add  $t0, $t0, $t3
+    lw   $t4, 0($t0)
+    nop
+    la   $t5, PlayerY
+    sw   $t4, 0($t5)
+
+    ; zero velocities
+    la   $t0, PlayerVX
+    sw   $zero, 0($t0)
+    la   $t0, PlayerVY
+    sw   $zero, 0($t0)
+
+    j    AdvanceDone
+    nop
+
+ClampRightOnly:
+    la   $t5, PlayerX
+    li   $t4, 304
+    sw   $t4, 0($t5)
+
+AdvanceDone:
+    lw   $ra, 4($sp)
+    addiu $sp, $sp, 8
+    jr   $ra
+    nop
+
+
+
+; RespawnCurrentArea
+
+RespawnCurrentArea:
+    addiu $sp, $sp, -8
+    sw    $ra, 4($sp)
+
+    la   $t9, CurrentArea
+    lw   $t8, 0($t9)
+    nop
+    sll  $t3, $t8, 2
+
+    la   $t0, AreaSpawnX
+    add  $t0, $t0, $t3
+    lw   $t4, 0($t0)
+    nop
+    la   $t5, PlayerX
+    sw   $t4, 0($t5)
+
+    la   $t0, AreaSpawnY
+    add  $t0, $t0, $t3
+    lw   $t4, 0($t0)
+    nop
+    la   $t5, PlayerY
+    sw   $t4, 0($t5)
+
+    la   $t0, PlayerVX
+    sw   $zero, 0($t0)
+    la   $t0, PlayerVY
+    sw   $zero, 0($t0)
+
+    lw   $ra, 4($sp)
+    addiu $sp, $sp, 8
+    jr   $ra
+    nop
+
+
+
+; InitPad / ReadInput
+
+InitPad:
+    addiu $sp, $sp, -16
+    sw    $ra, 12($sp)
+
+    la    $a0, PadBuf1
+    li    $a1, 0x22
+    la    $a2, PadBuf2
+    li    $a3, 0x22
+    li    $t1, 0x12          ; B(12h) InitPAD2
+    jal   0xB0
+    nop
+
+    li    $t1, 0x13          ; B(13h) StartPAD2
+    jal   0xB0
+    nop
+
+    la    $t0, PadBuf1
+    li    $t2, 0xFF
+    sb    $t2, 0($t0)
+    la    $t0, PadBuf2
+    sb    $t2, 0($t0)
+
+    lw    $ra, 12($sp)
+    addiu $sp, $sp, 16
+    jr    $ra
+    nop
+
+
+ReadInput:
+    la   $t0, PadBuf1
+    lb   $t1, 0($t0)
+    nop
+    li   $t2, 0xFF
+    beq  $t1, $t2, NoPad
+    nop
+
+    lhu  $t2, 2($t0)         ; raw buttons (active low)
+    nop
+    li   $v0, 0
+
+    ; LEFT (D-pad left) -> bit0
+    andi $t3, $t2, 0x80      ; bit7
+    bne  $t3, $zero, SkipLeft
+    nop
+    ori  $v0, $v0, 1
+SkipLeft:
+    ; RIGHT -> bit1
+    andi $t3, $t2, 0x20      ; bit5
+    bne  $t3, $zero, SkipRight
+    nop
+    ori  $v0, $v0, 2
+SkipRight:
+    ; UP -> bit2 (jump)
+    andi $t3, $t2, 0x10      ; bit4
+    bne  $t3, $zero, SkipJump
+    nop
+    ori  $v0, $v0, 4
+SkipJump:
+
+    ; edge detection new-press in v1
+    la   $t4, PrevButtons
+    lw   $t5, 0($t4)
+    nop
+    nor  $t6, $t5, $zero     ; ~prev
+    and  $v1, $v0, $t6
+    sw   $v0, 0($t4)
+
+    jr   $ra
+    nop
+
+NoPad:
+    move $v0, $zero
+    move $v1, $zero
+    jr   $ra
+    nop
+
+
+
+; UpdateTimer / DrawTimerBar
+
+UpdateTimer:
+    la   $t0, TimerFrames
+    lw   $t1, 0($t0)
+    nop
+    addi $t1, $t1, 1
+    sw   $t1, 0($t0)
+
+    li   $t2, 60
+    slt  $t3, $t1, $t2
+    bne  $t3, $zero, UT_Done
+    nop
+
+    sw   $zero, 0($t0)
+
+    la   $t3, TimerSeconds
+    lw   $t4, 0($t3)
+    nop
+    addi $t4, $t4, 1
+    sw   $t4, 0($t3)
+
+    li   $t5, 60
+    slt  $t6, $t4, $t5
+    bne  $t6, $zero, UT_Done
+    nop
+
+    sw   $zero, 0($t3)
+
+    la   $t6, TimerMinutes
+    lw   $t7, 0($t6)
+    nop
+    addi $t7, $t7, 1
+    sw   $t7, 0($t6)
+
+UT_Done:
+    jr   $ra
+    nop
+
+
+DrawTimerBar:
+    li   $t0, 0x1F801810     ; GP0
+
+    li   $t1, 0x60FFFFFF     ; white bar
+    sw   $t1, 0($t0)
+
+    li   $t2, 4              ; x
+    li   $t3, 8              ; y
+    sll  $t3, $t3, 16
+    or   $t3, $t3, $t2
+    sw   $t3, 0($t0)
+
+    la   $t4, TimerSeconds
+    lw   $t5, 0($t4)
+    nop
+    li   $t6, 59
+    slt  $t7, $t5, $t6
+    bne  $t7, $zero, SecOK
+    nop
+    li   $t5, 59
+SecOK:
+    sll  $t5, $t5, 2
+    addi $t5, $t5, 8
+    li   $t6, (4 << 16)
+    or   $t6, $t6, $t5
+    sw   $t6, 0($t0)
+
+    jr   $ra
+    nop
+
+
+
+; DrawPlayer: clears screen, draws ground, platforms, player,
+; and timer bar.
+
+DrawPlayer:
+    addiu $sp, $sp, -16
+    sw    $ra, 12($sp)
+
+    li   $t0, 0x1F801810   ; GP0
+
+    ; Clear screen (dark-ish)
+    li   $t1, 0x02080810
+    sw   $t1, 0($t0)
+    li   $t1, 0x00000000
+    sw   $t1, 0($t0)
+    li   $t1, (240 << 16) | 320
+    sw   $t1, 0($t0)
+
+    ; Ground strip (green-ish) at y=200
+    li   $t1, 0x6000C000
+    sw   $t1, 0($t0)
+    li   $t2, 200
+    sll  $t2, $t2, 16
+    sw   $t2, 0($t0)
+    li   $t1, (16 << 16) | 320
+    sw   $t1, 0($t0)
+
+    ; ----- draw current-area platforms -----
+    jal  LoadAreaPlatformInfo
+    nop
+    ; s2,s3,s4,t4 valid
+
+    li   $t1, 0x6000FF00    ; bright green platforms
+    li   $t5, 0             ; i = 0
+
+PlatDrawLoop:
+    beq  $t5, $t4, PlatDrawDone
+    nop
+
+    sll  $t6, $t5, 2
+
+    add  $t7, $s2, $t6
+    lw   $t7, 0($t7)        ; startX
+    nop
+
+    add  $t8, $s3, $t6
+    lw   $t8, 0($t8)        ; endX
+    nop
+
+    add  $t9, $s4, $t6
+    lw   $t9, 0($t9)        ; platY
+    nop
+
+    sw   $t1, 0($t0)        ; color
+
+    sll  $t9, $t9, 16
+    or   $t2, $t9, $t7      ; (y,x)
+    sw   $t2, 0($t0)
+
+    sub  $t2, $t8, $t7      ; width
+    li   $t3, 4             ; height
+    sll  $t3, $t3, 16
+    or   $t2, $t3, $t2
+    sw   $t2, 0($t0)
+
+    addi $t5, $t5, 1
+    j    PlatDrawLoop
+    nop
+
+PlatDrawDone:
+    ; ----- player (white 16x16) -----
+    la   $t3, PlayerX
+    lw   $t4, 0($t3)
+    nop
+    la   $t5, PlayerY
+    lw   $t6, 0($t5)
+    nop
+
+    li   $t1, 0x60FFFFFF
+    sw   $t1, 0($t0)
+
+    sll  $t6, $t6, 16
+    andi $t4, $t4, 0xFFFF
+    or   $t1, $t6, $t4
+    sw   $t1, 0($t0)
+
+    li   $t1, (16 << 16) | 16
+    sw   $t1, 0($t0)
+
+    ; HUD timer
+    jal  DrawTimerBar
+    nop
+
+    lw   $ra, 12($sp)
+    addiu $sp, $sp, 16
+    jr   $ra
+    nop
+
+
+
+; Variables / Level Data
+
+PlayerX:       .word 0
+PlayerY:       .word 0
+PlayerVX:      .word 0
+PlayerVY:      .word 0
+
+TimerFrames:   .word 0
+TimerSeconds:  .word 0
+TimerMinutes:  .word 0
+
+PadBuf1:       .word 0,0,0,0,0,0,0,0,0
+PadBuf2:       .word 0,0,0,0,0,0,0,0,0
+PrevButtons:   .word 0
+JumpPress:     .word 0
+
+CurrentArea:   .word 0
+NumAreas:      .word 5
+
+; spawn (x,y) per area – rough fits to your drawings
+AreaSpawnX:    .word 16, 16, 16, 16, 16
+AreaSpawnY:    .word 134,144, 44,134,176
+
+; number of platforms per area
+AreaNumPlatforms: .word 3, 5, 5, 4, 3
+
+; ---- Area 0 (first image) ----
+Area0XStart:   .word 0,   144, 256
+Area0XEnd:     .word 120, 264, 296
+Area0Y:        .word 150, 150, 110
+
+; ---- Area 1 ----
+Area1XStart:   .word 0,   176, 96, 160, 256
+Area1XEnd:     .word 80,  320, 128,192, 304
+Area1Y:        .word 160, 160, 120,120,  80
+
+; ---- Area 2 ----
+Area2XStart:   .word 0,   0,   160, 240, 288
+Area2XEnd:     .word 160, 120, 224, 280, 320
+Area2Y:        .word 60,  160, 140, 120,  90
+
+; ---- Area 3 ----
+Area3XStart:   .word 0,   96,  208, 288
+Area3XEnd:     .word 80,  144, 256, 320
+Area3Y:        .word 150, 130, 110, 180
+
+; ---- Area 4 ----
+Area4XStart:   .word 80, 192, 160
+Area4XEnd:     .word 128,224, 320
+Area4Y:        .word 160,120,  80
+
+; pointer tables
+AreaPlatXStartPtrs: .word Area0XStart, Area1XStart, Area2XStart, Area3XStart, Area4XStart
+AreaPlatXEndPtrs:   .word Area0XEnd,   Area1XEnd,   Area2XEnd,   Area3XEnd,   Area4XEnd
+AreaPlatYPtrs:      .word Area0Y,      Area1Y,      Area2Y,      Area3Y,      Area4Y
+
+CodeEnd:
+.close
